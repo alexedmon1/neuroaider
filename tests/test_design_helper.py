@@ -159,7 +159,10 @@ class TestInteractions:
         df = pd.DataFrame({
             'participant_id': [f'sub-{i}' for i in range(10)],
             'age': np.arange(10, dtype=float),
-            'weight': np.arange(10, 20, dtype=float),
+            # NOT an affine function of age: weight = age + 10 makes the two
+            # columns identical once mean-centred, so the design would be rank
+            # deficient and the interaction term unestimable.
+            'weight': np.array([12., 19., 14., 11., 17., 13., 20., 15., 18., 16.]),
         })
         helper = DesignHelper(df)
         helper.add_covariate('age', mean_center=True)

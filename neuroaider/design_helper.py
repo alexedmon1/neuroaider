@@ -631,7 +631,103 @@ class DesignHelper:
         logger.info(f"Design matrix shape: {design_matrix.shape}")
         logger.info(f"Columns: {column_names}")
 
+        self._check_rank(design_matrix, column_names)
+
         return design_matrix, column_names
+
+    def _describe_dependency(
+        self, X: np.ndarray, names: List[str], col: int, independent: List[int]
+    ) -> Optional[str]:
+        """Express a dependent column as a combination of independent ones.
+
+        Returns e.g. ``"group_cuprizone = batch_X + batch_Y + batch_Z"`` when the
+        relation is a clean small-integer combination, else None. Least squares
+        recovers the coefficients; they are only reported if they reproduce the
+        column exactly, so nothing misleading is printed.
+        """
+        if not independent:
+            return None
+        basis = X[:, independent]
+        coef, *_ = np.linalg.lstsq(basis, X[:, col], rcond=None)
+        if not np.allclose(basis @ coef, X[:, col], atol=1e-8):
+            return None
+        terms = []
+        for i, c in zip(independent, coef):
+            if abs(c) < 1e-8:
+                continue
+            rounded = round(c)
+            val = rounded if abs(c - rounded) < 1e-8 else round(c, 4)
+            if val == 1:
+                terms.append(f"+ {names[i]}")
+            elif val == -1:
+                terms.append(f"- {names[i]}")
+            elif val > 0:
+                terms.append(f"+ {val}*{names[i]}")
+            else:
+                terms.append(f"- {abs(val)}*{names[i]}")
+        if not terms:
+            return None
+        body = " ".join(terms).lstrip("+ ").strip()
+        return f"{names[col]} = {body}"
+
+    def _check_rank(self, X: np.ndarray, names: List[str]) -> None:
+        """Refuse a design that is not estimable, and say which columns collide.
+
+        A rank-deficient design has no unique least-squares solution: the GLM is
+        unidentifiable and downstream tools (randomise, FEAT) will either fail or
+        silently return something that cannot be interpreted. That is worth
+        catching HERE, when the design is written, rather than after a long fit.
+
+        The common cause is two factors that encode the same partition -- e.g. a
+        `batch` whose levels do not cross `group`, so group is a deterministic
+        function of batch. Reporting only "rank deficient" leaves the user to
+        find that themselves, so the dependent columns are named and, where the
+        relation is exact, written out.
+
+        Set ``helper.allow_rank_deficient = True`` to downgrade this to a warning
+        (rarely what you want; a rank-deficient design is not estimable however
+        it is obtained).
+        """
+        n_rows, n_cols = X.shape
+        rank = int(np.linalg.matrix_rank(X))
+        self.design_rank = rank
+        if rank == n_cols:
+            if n_rows < n_cols:
+                logger.warning(
+                    "Design has %d columns for %d rows -- full rank, but no "
+                    "residual degrees of freedom.", n_cols, n_rows
+                )
+            return
+
+        # Greedily find a maximal independent set, in column order, so the
+        # columns reported as dependent are the LATER ones the user added.
+        independent: List[int] = []
+        for j in range(n_cols):
+            trial = independent + [j]
+            if np.linalg.matrix_rank(X[:, trial]) == len(trial):
+                independent = trial
+        dependent = [j for j in range(n_cols) if j not in independent]
+
+        lines = [
+            f"Design matrix is rank deficient: rank {rank} of {n_cols} columns "
+            f"({n_rows} rows). The model is not estimable -- there is no unique "
+            f"solution, so any fit is uninterpretable.",
+            f"  independent columns: {[names[j] for j in independent]}",
+            f"  redundant columns:   {[names[j] for j in dependent]}",
+        ]
+        for j in dependent:
+            rel = self._describe_dependency(X, names, j, independent)
+            if rel:
+                lines.append(f"  exact relation: {rel}")
+        lines.append(
+            "  Drop one of the colliding factors, or combine their levels. This "
+            "usually means two factors encode the same partition of subjects."
+        )
+        msg = "\n".join(lines)
+        if getattr(self, "allow_rank_deficient", False):
+            logger.warning(msg)
+            return
+        raise ValueError(msg)
 
     def build_contrast_matrix(self) -> Tuple[np.ndarray, List[str]]:
         """
