@@ -1081,6 +1081,34 @@ class DesignHelper:
         output_path.write_text("\n".join(lines))
         logger.info(f"Saved design description: {output_path}")
 
+    # ------------------------------------------------------------------ #
+    # What the design means
+    # ------------------------------------------------------------------ #
+    def _factor_for_column(self, col_name: str):
+        """(factor, level) when ``col_name`` is a factor-level column, else (None, None)."""
+        if "×" in col_name:
+            return None, None
+        for factor in self.factors:
+            prefix = f"{factor['name']}_"
+            if col_name.startswith(prefix):
+                level = col_name[len(prefix):]
+                if level in [str(lv) for lv in factor['levels']]:
+                    return factor, level
+        return None, None
+
+    @staticmethod
+    def _reference(factor) -> str:
+        return str(factor['reference'] or factor['levels'][0])
+
+    def _column_kind(self, col_name: str) -> str:
+        if col_name == "Intercept":
+            return "intercept"
+        if "×" in col_name:
+            return "interaction"
+        if any(col_name == c['name'] for c in self.covariates):
+            return "covariate"
+        return "group"
+
     def _describe_column(self, col_name: str, col_idx: int) -> str:
         """Return a human-readable description of a design matrix column."""
         if col_name == "Intercept":
@@ -1089,91 +1117,155 @@ class DesignHelper:
         # Check covariates
         for cov in self.covariates:
             if col_name == cov['name']:
-                parts = ["Continuous"]
+                parts = [f"{cov['name']}, continuous"]
                 if cov['standardize']:
                     parts.append("(z-scored)")
                 elif cov['mean_center']:
                     parts.append("(mean-centered)")
                 return " ".join(parts)
 
-        # Check factors
-        for factor in self.factors:
-            prefix = f"{factor['name']}_"
-            if col_name.startswith(prefix) and "×" not in col_name:
-                level = col_name[len(prefix):]
-                if level in [str(lv) for lv in factor['levels']]:
-                    ref = factor['reference'] or factor['levels'][0]
-                    if factor['coding'] == 'dummy':
-                        return (
-                            f"Dummy coding (ref={ref}). "
-                            f"1 if {factor['name']} is {level}, 0 otherwise."
-                        )
-                    elif factor['coding'] == 'effect':
-                        return (
-                            f"Effect coding (ref={ref}). "
-                            f"+1 if {factor['name']} is {level}, "
-                            f"-1 if {ref}."
-                        )
-                    elif factor['coding'] == 'one-hot':
-                        return f"One-hot. 1 if {factor['name']} is {level}, 0 otherwise."
+        factor, level = self._factor_for_column(col_name)
+        if factor is not None:
+            name = factor['name']
+            if factor['coding'] == 'dummy' and self.add_intercept:
+                ref = self._reference(factor)
+                return (f"Dummy coding (ref={ref}). 1 if {name} is {level}, 0 otherwise "
+                        f"-- its weight is the {level} - {ref} difference.")
+            if factor['coding'] == 'dummy':
+                return (f"1 if {name} is {level}, 0 otherwise -- without an intercept its "
+                        f"weight is the {level} group mean.")
+            if factor['coding'] == 'effect':
+                ref = self._reference(factor)
+                return (f"Effect coding (ref={ref}). +1 if {name} is {level}, "
+                        f"-1 if {ref}, 0 otherwise.")
+            if factor['coding'] == 'one-hot':
+                return f"One-hot. 1 if {name} is {level}, 0 otherwise."
 
         # Check interactions
         if "×" in col_name:
-            return f"Interaction term ({col_name.replace('×', ' x ')})"
+            return f"Interaction term ({col_name.replace('×', ' x ')}): product of its parts"
 
         return "Design column"
 
-    def _explain_contrast(self, contrast: dict, vector: np.ndarray) -> str:
-        """Return a human-readable explanation of what a contrast tests."""
+    def _contrast_meaning(self, contrast: dict, vector) -> dict:
+        """``{tests, test_kind[, group_a, group_b]}`` for one contrast.
+
+        ``test_kind`` is ``two_group`` only when the vector compares two group
+        means (a dummy-coded level against its reference, or +1/-1 on two
+        group-mean or level columns of one factor); ``group_a`` is the group that
+        is higher when the statistic is positive.
+        """
         ctype = contrast['type']
+        names = self.design_column_names
+        nonzero = [(names[i], float(v)) for i, v in enumerate(vector) if v != 0]
 
         if ctype == 'covariate':
-            cov = contrast['covariate']
-            direction = "positive" if contrast['direction'] == '+' else "negative"
-            return f"{direction.capitalize()} effect of {cov}"
+            sign = "Positive" if contrast['direction'] == '+' else "Negative"
+            return {"tests": f"{sign} association with {contrast['covariate']}",
+                    "test_kind": "regression"}
 
-        elif ctype == 'factor':
-            factor = contrast['factor']
-            level = contrast['level']
-            # Find reference
-            ref = None
-            for f in self.factors:
-                if f['name'] == factor:
-                    ref = f['reference'] or f['levels'][0]
-                    break
-            if f and f['coding'] == 'effect':
-                return f"{factor} {level} vs grand mean"
-            return f"{factor} {level} vs {ref}" if ref else f"{factor} {level}"
+        if ctype == 'interaction':
+            sign = "positive" if contrast['direction'] == '+' else "negative"
+            return {"tests": (f"Interaction {contrast['interaction'].replace('×', ' x ')} "
+                              f"at {contrast['level']} ({sign})"),
+                    "test_kind": "interaction"}
 
-        elif ctype == 'interaction':
-            return (
-                f"Interaction: {contrast['interaction']} at {contrast['level']} "
-                f"({'positive' if contrast['direction'] == '+' else 'negative'})"
-            )
+        if ctype in ('factor', 'custom') and len(nonzero) == 1:
+            col, val = nonzero[0]
+            if col == "Intercept":
+                return {"tests": f"Mean {'>' if val > 0 else '<'} 0 (one-sample)",
+                        "test_kind": "one_sample"}
+            if any(col == c['name'] for c in self.covariates):
+                sign = "Positive" if val > 0 else "Negative"
+                return {"tests": f"{sign} association with {col}", "test_kind": "regression"}
+            factor, level = self._factor_for_column(col)
+            if factor is not None and factor['coding'] == 'dummy' and self.add_intercept:
+                ref = self._reference(factor)
+                a, b = (level, ref) if val > 0 else (ref, level)
+                return {"tests": f"{factor['name']} {a} > {b}", "test_kind": "two_group",
+                        "group_a": a, "group_b": b}
+            if factor is not None and factor['coding'] == 'effect':
+                return {"tests": (f"{factor['name']} {level} {'>' if val > 0 else '<'} "
+                                  f"the grand mean (effect coding)"),
+                        "test_kind": "custom"}
 
-        elif ctype == 'custom':
-            # Describe based on non-zero elements
-            nonzero = [
-                (self.design_column_names[i], v)
-                for i, v in enumerate(vector) if v != 0
-            ]
-            if len(nonzero) == 1:
-                col, val = nonzero[0]
-                direction = "positive" if val > 0 else "negative"
-                return f"{direction.capitalize()} effect of {col}"
-            elif len(nonzero) == 2:
-                (col1, v1), (col2, v2) = nonzero
-                if v1 > 0 and v2 < 0:
-                    return f"{col1} > {col2}"
-                elif v1 < 0 and v2 > 0:
-                    return f"{col2} > {col1}"
-            # Fallback: list the weights
-            parts = []
-            for col, val in nonzero:
-                parts.append(f"{val:+g}*{col}")
-            return " ".join(parts)
+        if len(nonzero) == 2:
+            (c1, v1), (c2, v2) = nonzero
+            f1, l1 = self._factor_for_column(c1)
+            f2, l2 = self._factor_for_column(c2)
+            same = f1 is not None and f2 is not None and f1['name'] == f2['name']
+            means = same and (not self.add_intercept or f1['coding'] in ('dummy', 'one-hot'))
+            if means and v1 == -v2:
+                a, b = (l1, l2) if v1 > 0 else (l2, l1)
+                return {"tests": f"{f1['name']} {a} > {b}", "test_kind": "two_group",
+                        "group_a": a, "group_b": b}
 
-        return contrast['name']
+        weights = " ".join(f"{v:+g}*{c}" for c, v in nonzero)
+        return {"tests": f"Weighted combination: {weights}", "test_kind": "custom"}
+
+    def _explain_contrast(self, contrast: dict, vector: np.ndarray) -> str:
+        """Return a human-readable explanation of what a contrast tests."""
+        return self._contrast_meaning(contrast, vector)["tests"]
+
+    def describe(self) -> Dict:
+        """The design as a record: every row, column and contrast, with meaning.
+
+        Returns a dict in neurofaune's design-record schema
+        (``neurofaune.design/1``; ``neurofaune.analysis.stats.design_record``):
+        the subject id of each row, what each column codes, and for each
+        contrast its vector, what it tests and its test kind. Write it beside
+        the matrices with ``design_record.write_design_record(design_dir,
+        helper.describe())``, which also checks it against them.
+        """
+        if self.design_matrix is None:
+            self.build_design_matrix()
+        contrast_matrix, contrast_names = self.build_contrast_matrix()
+
+        factor_names = [f['name'] for f in self.factors]
+        groups = None
+        if factor_names:
+            counts = self.df.groupby(factor_names).size()
+            groups = {}
+            for idx, n in counts.items():
+                key = idx if isinstance(idx, tuple) else (idx,)
+                label = (str(key[0]) if len(factor_names) == 1 else
+                         ", ".join(f"{nm}={v}" for nm, v in zip(factor_names, key)))
+                groups[label] = int(n)
+
+        columns = [{"index": i + 1, "name": name,
+                    "meaning": self._describe_column(name, i),
+                    "kind": self._column_kind(name)}
+                   for i, name in enumerate(self.design_column_names)]
+        contrasts = []
+        for i, (contrast, vector) in enumerate(zip(self.contrasts, contrast_matrix)):
+            entry = {"index": i + 1, "name": contrast['name'],
+                     "vector": [float(v) for v in vector]}
+            entry.update(self._contrast_meaning(contrast, vector))
+            contrasts.append(entry)
+
+        record = {
+            "schema": "neurofaune.design/1",
+            "n": int(self.design_matrix.shape[0]),
+            "rows": {"ids": [str(s) for s in self.df[self.subject_column]]}
+                    if self.subject_column in self.df.columns else {},
+            "columns": columns,
+            "contrasts": contrasts,
+        }
+        if groups:
+            record["groups"] = groups
+        refs = [f"{f['name']}: reference {self._reference(f)} ({f['coding']} coding)"
+                for f in self.factors if f['coding'] in ('effect', 'dummy') and self.add_intercept]
+        if refs:
+            record["notes"] = refs
+        if self.ftests:
+            ftest_mat, _ = self.build_ftest_matrix()
+            record["ftests"] = [
+                {"index": i + 1, "name": ft['name'],
+                 "contrasts": [j + 1 for j, v in enumerate(row) if v],
+                 "tests": "Any of: " + ", ".join(contrast_names[j]
+                                                  for j, v in enumerate(row) if v)}
+                for i, (ft, row) in enumerate(zip(self.ftests, ftest_mat))]
+        return record
 
     def summary(self) -> str:
         """
