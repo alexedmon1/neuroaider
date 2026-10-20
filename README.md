@@ -259,6 +259,7 @@ Main class for creating design matrices.
 - `save(design_mat, design_con, design_fts=None, contrast_names=None, summary=None)` - Save files (`.fts` auto-written when F-tests defined)
 - `summary()` - Print design summary
 - `write_description(output_path)` - Write human-readable design description
+- `group_counts()` - Subjects per level of each factor, `{factor: {level: n}}` (also in the JSON summary)
 
 ### `SubjectValidator`
 
@@ -320,9 +321,20 @@ Complete design specification (optional):
   "columns": ["Intercept", "age", "sex_1", "group_1"],
   "contrasts": ["age_positive", "age_negative", "patient_vs_control"],
   "ftests": [{"name": "omnibus", "contrasts": ["age_positive", "age_negative"]}],
+  "group_counts": {"sex": {"1": 12, "2": 11}, "group": {"control": 12, "patient": 11}},
   ...
 }
 ```
+
+`group_counts` gives the number of subjects at each level of each factor,
+`{factor: {level: n}}`, counted exactly as the "Group breakdown" in
+`write_description()`. Levels are JSON keys, so they are written as text
+(`"1"`, not `1`). Designs with more than one factor also get
+`group_counts_crossed`, one entry per combination of levels:
+`[{"levels": {"group": "control", "sex": "1"}, "n": 6}, ...]`. With each factor's
+`reference` (in `factors`), this is what a downstream tool needs for a power
+calculation: the n in each group and which group is the baseline. neuroaider
+itself computes no power or effect sizes.
 
 ## Interaction Terms
 

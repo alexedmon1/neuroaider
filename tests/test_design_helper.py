@@ -477,3 +477,91 @@ class TestFTests:
 
         assert summary['n_ftests'] == 1
         assert summary['ftests'][0]['name'] == 'test'
+
+
+class TestGroupCounts:
+    """The JSON summary carries n per group, for downstream power calculations."""
+
+    def _save(self, helper, tmp_path):
+        import json
+
+        summary_file = tmp_path / 'design_summary.json'
+        helper.save(tmp_path / 'design.mat', tmp_path / 'design.con',
+                    summary_file=summary_file)
+        with open(summary_file) as f:
+            return json.load(f)
+
+    def test_one_factor(self, tmp_path):
+        df = pd.DataFrame({
+            'participant_id': [f'sub-{i:02d}' for i in range(7)],
+            'group': ['control'] * 4 + ['patient'] * 3,
+            'age': [25, 30, 35, 28, 32, 27, 40],
+        })
+        helper = DesignHelper(df)
+        helper.add_categorical('group', coding='effect', reference='control')
+        helper.add_covariate('age', mean_center=True)
+        helper.add_contrast('patient_vs_control', vector=[0, 1, 0])
+
+        summary = self._save(helper, tmp_path)
+
+        assert summary['group_counts'] == {'group': {'control': 4, 'patient': 3}}
+        assert 'group_counts_crossed' not in summary
+        assert summary['factors'][0]['reference'] == 'control'
+
+    def test_numeric_levels_are_text_keys(self, helper, tmp_path):
+        helper.add_categorical('group', coding='effect')
+        helper.add_contrast('g', vector=[0, 1])
+
+        summary = self._save(helper, tmp_path)
+
+        assert summary['group_counts'] == {'group': {'1': 3, '2': 3}}
+
+    def test_two_factors_marginal_and_crossed(self, tmp_path):
+        df = pd.DataFrame({
+            'participant_id': [f'sub-{i:02d}' for i in range(8)],
+            'group': ['C', 'C', 'C', 'P', 'P', 'P', 'P', 'P'],
+            'sex': ['F', 'M', 'M', 'F', 'F', 'F', 'M', 'M'],
+        })
+        helper = DesignHelper(df)
+        helper.add_categorical('group', coding='effect', reference='C')
+        helper.add_categorical('sex', coding='effect', reference='F')
+        helper.add_contrast('g', vector=[0, 1, 0])
+
+        summary = self._save(helper, tmp_path)
+
+        assert summary['group_counts'] == {
+            'group': {'C': 3, 'P': 5},
+            'sex': {'F': 4, 'M': 4},
+        }
+        assert summary['group_counts_crossed'] == [
+            {'levels': {'group': 'C', 'sex': 'F'}, 'n': 1},
+            {'levels': {'group': 'C', 'sex': 'M'}, 'n': 2},
+            {'levels': {'group': 'P', 'sex': 'F'}, 'n': 3},
+            {'levels': {'group': 'P', 'sex': 'M'}, 'n': 2},
+        ]
+
+    def test_agrees_with_the_text_description(self, tmp_path):
+        df = pd.DataFrame({
+            'participant_id': [f'sub-{i:02d}' for i in range(5)],
+            'group': ['A', 'B', 'B', 'A', 'B'],
+        })
+        helper = DesignHelper(df)
+        helper.add_categorical('group', coding='effect', reference='A')
+        helper.add_contrast('g', vector=[0, 1])
+
+        summary = self._save(helper, tmp_path)
+        helper.write_description(tmp_path / 'design_description.txt')
+        text = (tmp_path / 'design_description.txt').read_text()
+
+        for level, n in summary['group_counts']['group'].items():
+            assert f"group={level}: {n}" in text
+
+    def test_no_factors_no_counts(self, tmp_path):
+        df = pd.DataFrame({'participant_id': ['a', 'b', 'c'], 'age': [1.0, 2.0, 4.0]})
+        helper = DesignHelper(df)
+        helper.add_covariate('age', mean_center=True)
+        helper.add_contrast('age_pos', covariate='age', direction='+')
+
+        summary = self._save(helper, tmp_path)
+
+        assert summary['group_counts'] == {}

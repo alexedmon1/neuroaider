@@ -958,13 +958,58 @@ class DesignHelper:
                 'covariates': convert_to_native(self.covariates),
                 'factors': convert_to_native(self.factors),
                 'interactions': convert_to_native(self.interactions),
-                'validated': self.validated
+                'validated': self.validated,
+                'group_counts': self.group_counts(),
             }
+            if len(self.factors) > 1:
+                summary['group_counts_crossed'] = self.group_counts_crossed()
 
             summary_file = Path(summary_file)
             with open(summary_file, 'w') as f:
                 json.dump(summary, f, indent=2)
             logger.info(f"Saved summary: {summary_file}")
+
+    def _level_counts(self, factor_name: str) -> pd.Series:
+        """Subjects per level of one factor, in level order."""
+        return self.df[factor_name].value_counts().sort_index()
+
+    def _crossed_level_counts(self) -> pd.Series:
+        """Subjects per combination of levels across every factor."""
+        return self.df.groupby([f['name'] for f in self.factors]).size()
+
+    def group_counts(self) -> Dict[str, Dict[str, int]]:
+        """
+        Subjects per level of each factor: ``{factor: {level: n}}``.
+
+        Computed as the "Group breakdown" in write_description() is, so the
+        JSON summary and the text description cannot disagree. Levels are
+        keyed by their text (JSON keys are strings): ``str(level)``. Read with
+        each factor's ``reference`` in the summary's ``factors``, this gives a
+        downstream tool the n per group, and which group is the baseline, that
+        a power calculation needs.
+        """
+        return {
+            f['name']: {
+                str(level): int(n)
+                for level, n in self._level_counts(f['name']).items()
+            }
+            for f in self.factors
+        }
+
+    def group_counts_crossed(self) -> List[Dict]:
+        """
+        Subjects per combination of factor levels, for designs with more
+        than one factor: ``[{'levels': {factor: level}, 'n': n}, ...]``.
+        """
+        names = [f['name'] for f in self.factors]
+        cells = []
+        for idx, n in self._crossed_level_counts().items():
+            values = idx if isinstance(idx, tuple) else (idx,)
+            cells.append({
+                'levels': {name: str(v) for name, v in zip(names, values)},
+                'n': int(n),
+            })
+        return cells
 
     def write_description(self, output_path: Union[str, Path]) -> None:
         """
@@ -1001,11 +1046,11 @@ class DesignHelper:
             lines.append("")
             lines.append("  Group breakdown:")
             if len(factor_names) == 1:
-                counts = self.df[factor_names[0]].value_counts().sort_index()
+                counts = self._level_counts(factor_names[0])
                 for level, n in counts.items():
                     lines.append(f"    {factor_names[0]}={level}: {n}")
             else:
-                counts = self.df.groupby(factor_names).size()
+                counts = self._crossed_level_counts()
                 for idx, n in counts.items():
                     if isinstance(idx, tuple):
                         label = ", ".join(
